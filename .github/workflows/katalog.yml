@@ -1,0 +1,65 @@
+# Uyum Market günlük katalog: altigenay/uyum-market-releases deposunda .github/workflows/katalog.yml olarak durur.
+# Her gün tüm F-Droid depolarından kataloğu yeniden üretir ve "katalog" ön sürümüne yükler.
+# Uygulama açılışta katalog-meta.json'u sorar, daha yeniyse indirir (CatalogSync.java).
+# "katalog" ön sürüm (prerelease) olduğu için releases/latest (uygulama güncellemesi) etkilenmez.
+name: Günlük katalog
+
+on:
+  schedule:
+    - cron: "17 2 * * *"        # her gün 05:17 (TSİ)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: katalog
+  cancel-in-progress: false
+
+jobs:
+  katalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Kataloğu üret
+        working-directory: katalog
+        env:
+          NO_ASSETS: "1"
+          DIST: ${{ github.workspace }}/dist
+          CATALOG_CACHE: ${{ runner.temp }}/index
+        run: python3 build_catalog.py
+
+      - name: Sağlamlık denetimi
+        run: |
+          python3 - <<'EOF'
+          import json, gzip
+          m = json.load(open("dist/catalog-meta.json"))
+          for f, info in m["flavors"].items():
+              n = len(json.loads(gzip.open(f"dist/catalog-{f}.json.gz").read()))
+              assert n == info["n"] and n > 3000, (f, n)
+              print(f, n, "uygulama")
+          EOF
+
+      - name: "Katalog sürümüne yükle"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view katalog >/dev/null 2>&1 || \
+            gh release create katalog --prerelease --latest=false --title "Günlük katalog" \
+              --notes "Uyum Market'in uygulama listesi; her gün otomatik yenilenir. Kurulacak dosya değildir."
+          # Önce sıkıştırılmış listeler, en son meta: uygulama yeni meta'yı görürse dosyalar hazırdır.
+          gh release upload katalog dist/catalog-legacy.json.gz dist/catalog-modern.json.gz dist/catalog-adb.json.gz --clobber
+          gh release upload katalog dist/catalog-meta.json --clobber
+
+      - name: Çeviri önbelleğini sakla
+        run: |
+          git config user.name "katalog-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add katalog/translation_cache.json
+          git diff --cached --quiet || (git commit -m "Katalog: çeviri önbelleği" && git push)
