@@ -82,6 +82,7 @@ REPOS = [
 ]
 SUPPLEMENT = {"fdroid-arsiv", "guardian-arsiv"}
 TIER = {r[0]: r[3] for r in REPOS}
+GH_REPO = {}          # paket → GitHub projesi (görünen kaynak adı için)
 # Cihaz tipleri: Android sürümleri x işlemci (ABI) profilleri. Her biri için en iyi sürüm seçilir.
 SDKS = {"legacy": [19, 21, 22, 23, 24, 25, 26, 27], "modern": [28, 29, 30, 31, 32, 33, 34, 35, 36],
         "adb": [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]}     # ADB sürümü: Android 5.0+
@@ -372,10 +373,13 @@ def _v1_to_v2(base, d):
                     "signer": {"sha256": [v["signer"]]} if v.get("signer") else {},
                 },
             }
-    return {"packages": out}
+    r = d.get("repo") or {}
+    return {"repo": {"name": r.get("name") or "", "address": r.get("address") or "",
+                     "mirrors": [{"url": m} for m in r.get("mirrors") or []]},
+            "packages": out}
 
 
-def load_index(tag, base):
+def load_index(tag, base, timeout=600):
     local = os.path.join(CACHE_DIR, tag + "-v2.json")
     os.makedirs(CACHE_DIR, exist_ok=True)
     fresh = os.path.exists(local) and time.time() - os.path.getmtime(local) < 86400
@@ -383,12 +387,12 @@ def load_index(tag, base):
         print(f"[{tag}] yerel index kullanılıyor", flush=True)
         return json.loads(open(local, "rb").read().decode("utf-8"))
     try:
-        idx = json.loads(http_get(base + "/index-v2.json", retries=2).decode("utf-8"))
+        idx = json.loads(http_get(base + "/index-v2.json", timeout, retries=2).decode("utf-8"))
         if not isinstance(idx, dict) or "packages" not in idx:
             raise ValueError("index-v2 değil")
     except Exception as e:                         # noqa: BLE001
         print(f"[{tag}] index-v2 yok ({str(e)[:60]}), index-v1.jar deneniyor", flush=True)
-        jar = http_get(base + "/index-v1.jar", retries=2)
+        jar = http_get(base + "/index-v1.jar", timeout, retries=2)
         idx = _v1_to_v2(base, json.loads(zipfile.ZipFile(io.BytesIO(jar)).read("index-v1.json")))
     try:
         open(local, "w", encoding="utf-8").write(json.dumps(idx, ensure_ascii=False))
@@ -397,9 +401,51 @@ def load_index(tag, base):
     return idx
 
 
+SKIP_URL = re.compile(r"nightly|beta|testing|experimental|canary|alpha|debug|/dev\b|-dev\b|archive|\.onion", re.I)
+
+
+def _norm(u):
+    return u.strip().rstrip("/").replace("http://", "https://")
+
+
+def _repo_name(idx, fallback):
+    n = (idx.get("repo") or {}).get("name")
+    if isinstance(n, dict):
+        n = n.get("en-US") or next(iter(n.values()), "")
+    return (n or fallback)[:40]
+
+
+def discover_repos(known):
+    """İnternetteki diğer F-Droid depoları: F-Droid'in repo-monitor raporu + IzzyOnDroid'in depo listesi.
+    Aynalar (aynı deponun kopyaları), test/nightly depoları ve açılmayanlar atlanır. {etiket: (ad, adres)}."""
+    urls = set()
+    try:
+        rep = json.loads(http_get("https://fdroid.gitlab.io/repo-monitor/report.json", 120, 2))
+        urls |= set(rep[max(rep)])
+    except Exception as e:                         # noqa: BLE001
+        print("[depo] repo-monitor alınamadı:", e, file=sys.stderr)
+    try:
+        page = http_get("https://android.izzysoft.de/articles/named/list-of-fdroid-repos?lang=en", 120, 2)
+        urls |= set(re.findall(r"https://[^\"'<> ]+", page.decode("utf-8", "replace")))
+    except Exception as e:                         # noqa: BLE001
+        print("[depo] Izzy listesi alınamadı:", e, file=sys.stderr)
+    known_n = {_norm(u) for u in known}
+    out = []
+    for u in sorted({_norm(x) for x in urls}):
+        if u in known_n or SKIP_URL.search(u) or "izzysoft.de/articles" in u or "f-droid.org/" in u and "/repo" not in u:
+            continue
+        if not re.search(r"fdroid|f-droid|/repo$", u, re.I):
+            continue
+        tag = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^https://", "", u).lower()).strip("-")[:48]
+        out.append((tag, u))
+    return out
+
+
 def _fetch_all():
-    """Depoları paralel indirir: {etiket: index}. İndirilemeyen depo atlanır (sebebi yazılır)."""
+    """Depoları paralel indirir: {etiket: index}. İndirilemeyen depo atlanır (sebebi yazılır).
+    Sabit listeye ek olarak bulunan depolar REPOS'a eklenir (öncelik 2)."""
     out = {}
+    extra = discover_repos([r[2] for r in REPOS])
 
     def one(r):
         tag, _, base, _ = r
@@ -412,7 +458,48 @@ def _fetch_all():
         for tag, idx in pool.map(one, REPOS):
             if idx is not None:
                 out[tag] = idx
+    # Aynaları tanımak için: bilinen depoların kendi adresleri ve bildirdikleri ayna adresleri
+    seen = {_norm(r[2]) for r in REPOS}
+    for idx in out.values():
+        repo = idx.get("repo") or {}
+        if repo.get("address"):
+            seen.add(_norm(repo["address"]))
+        for m in repo.get("mirrors") or []:
+            if isinstance(m, dict) and m.get("url"):
+                seen.add(_norm(m["url"]))
+    extra = [(t, u) for t, u in extra if u not in seen]
+    print(f"[depo] {len(extra)} ek depo deneniyor", flush=True)
+
+    def probe(x):
+        tag, u = x
+        try:
+            idx = load_index(tag, u, 90)
+            return tag, u, idx if idx.get("packages") else None
+        except Exception:                          # noqa: BLE001
+            return tag, u, None
+    added = 0
+    with cf.ThreadPoolExecutor(max_workers=12) as pool:
+        for tag, u, idx in pool.map(probe, extra):
+            if idx is None:
+                continue
+            addr = _norm((idx.get("repo") or {}).get("address") or u)
+            if addr != u and addr in seen:
+                continue                            # başka bir deponun aynası
+            seen.add(addr)
+            seen.add(u)
+            REPOS.append((tag, _repo_name(idx, tag), u, 2))
+            TIER[tag] = 2
+            out[tag] = idx
+            added += 1
+    print(f"[depo] {added} ek depo eklendi (toplam {len(out)})", flush=True)
     return out
+
+
+def _int(x, default=0):
+    try:
+        return int(x) if x not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
 
 
 def collect():
@@ -450,16 +537,42 @@ def collect():
                 url = base + fname if fname.startswith("/") else base + "/" + fname
                 g["variants"].setdefault(url, {
                     "u": url, "r": tag,
-                    "v": man.get("versionCode") or 0,
-                    "vn": (man.get("versionName") or "")[:24],
-                    "m": sdk.get("minSdkVersion") or 1,
-                    "x": man.get("maxSdkVersion") or 0,
-                    "ts": sdk.get("targetSdkVersion") or sdk.get("minSdkVersion") or 1,
-                    "sz": (v.get("file") or {}).get("size") or 0,
-                    "ab": man.get("nativecode") or [],
+                    "v": _int(man.get("versionCode")),
+                    "vn": str(man.get("versionName") or "")[:24],
+                    "m": _int(sdk.get("minSdkVersion"), 1),
+                    "x": _int(man.get("maxSdkVersion")),
+                    "ts": _int(sdk.get("targetSdkVersion")) or _int(sdk.get("minSdkVersion"), 1),
+                    "sz": _int((v.get("file") or {}).get("size")),
+                    "ab": [a for a in (man.get("nativecode") or []) if isinstance(a, str)],
                 })
             if tag not in SUPPLEMENT and meta:
                 entry["metas"].append((tier, tag, base, meta))
+
+    # GitHub Releases: aynı anahtarla imzalı sürümler F-Droid/geliştirici deposu grubuna katılır (daha yeni sürüm gelir).
+    if not os.environ.get("NO_GITHUB"):
+        try:
+            import github_catalog
+            gh = github_catalog.collect()
+        except Exception as e:                     # noqa: BLE001
+            print("[github] HATA:", e, file=sys.stderr)
+            gh = {}
+        TIER["gh"] = 1
+        for pname, g in gh.items():
+            entry = pkgs.setdefault(pname, {"groups": {}, "metas": []})
+            for v in g["variants"]:
+                key = tuple(sorted(s.lower() for s in v["sg"]))
+                grp = entry["groups"].setdefault(key, {"key": key, "tier": g["tier"], "repos": [], "variants": {}})
+                grp["tier"] = min(grp["tier"], g["tier"])
+                if "gh" not in grp["repos"]:
+                    grp["repos"].append("gh")
+                grp["variants"].setdefault(v["u"], {k: x for k, x in v.items() if k != "sg"})
+            m = g["meta"]
+            meta = {"name": {"en-US": m["name"]}, "summary": {"en-US": m["summary"]},
+                    "description": {"en-US": m["desc"]}, "license": m["license"]}
+            if m["icon"]:
+                meta["icon"] = {"en-US": {"name": m["icon"]}}
+            entry["metas"].append((g["tier"] + 0.5, "gh", "", meta))   # açıklamada depo metni önce gelir
+            GH_REPO[pname] = g["repo"]
 
     best = {}
     for pname, e in pkgs.items():
@@ -532,6 +645,9 @@ def vjson(vs):
 def main():
     data = collect()
     names = {r[0]: r[1] for r in REPOS}
+
+    def rname(tag, pkg):
+        return "GitHub · " + GH_REPO.get(pkg, "") if tag == "gh" else names.get(tag, "")
     print(f"[veri] {len(data)} paket")
     # tür → paket → [(grup, seçilen sürümler)], birincil önce: önce depo önceliği, sonra en yeni sürüm
     per = {f: {} for f in SDKS}
@@ -561,21 +677,27 @@ def main():
     stamp = int(time.time())
     dist = os.environ.get("DIST")
     meta_all = {"t": stamp, "flavors": {}}
+    tv_tr = {}
     for f, groups in per.items():
         out = []
         for p, gs in groups.items():
             it = data[p]
             name = it["n_tr"] or it["n"]
             summary = strip_html(it["s_tr"] or "") or tr.get(it["s"], "") or it["s"]
-            desc = strip_html(it["d_tr"] or "") or tr.get(it["d"], "") or it["d"]
+            # Telefon/tablet: uzun açıklama özgün dilinde (uygulama içinde "Türkçeye çevir" ile çevrilir).
+            # TV için hazır çeviri ayrı dosyada (catalog-tr.json.gz): uygulama TV kipinde onu kullanır.
+            native_d = strip_html(it["d_tr"] or "")
+            desc = native_d or it["d"]
+            if not native_d and tr.get(it["d"]):
+                tv_tr[it["p"]] = {"h": hashlib.sha1(desc.encode("utf-8")).hexdigest()[:10], "d": tr[it["d"]]}
             g0, vs0 = gs[0]
             o = {
                 "p": it["p"], "n": name, "s": summary, "d": desc,
-                "c": it["c"], "l": it["l"], "i": it["i"], "r": vs0[0]["r"], "rn": names.get(vs0[0]["r"], ""),
+                "c": it["c"], "l": it["l"], "i": it["i"], "r": vs0[0]["r"], "rn": rname(vs0[0]["r"], it["p"]),
                 "sc": it["sc"], "fg": it["fg"],
                 "t": 1 if (it["s_tr"] or it["d_tr"]) else 0, "vs": vjson(vs0), "sg": list(g0["key"]),
             }
-            alts = [{"r": vs[0]["r"], "rn": names.get(vs[0]["r"], ""), "sg": list(g["key"]), "vs": vjson(vs)}
+            alts = [{"r": vs[0]["r"], "rn": rname(vs[0]["r"], it["p"]), "sg": list(g["key"]), "vs": vjson(vs)}
                     for g, vs in gs[1:] if g["key"]]
             if alts:
                 o["alt"] = alts
@@ -599,6 +721,10 @@ def main():
         print(f"  [{f}] {len(out)} uygulama · {sum(len(x['vs']) for x in out)} APK · {nalt} başka imzalı · "
               f"{sum(1 for x in out if x['sc'])} ekran görüntülü · {len(body)/1024:.0f} KB")
     if dist:
+        import gzip
+        gz = gzip.compress(json.dumps(tv_tr, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 9, mtime=0)
+        open(os.path.join(dist, "catalog-tr.json.gz"), "wb").write(gz)
+        meta_all["tr"] = {"sha256": hashlib.sha256(gz).hexdigest(), "size": len(gz), "n": len(tv_tr)}
         with open(os.path.join(dist, "catalog-meta.json"), "w") as fh:
             json.dump(meta_all, fh)
         print(f"[dist] {dist}: {json.dumps(meta_all)}")
