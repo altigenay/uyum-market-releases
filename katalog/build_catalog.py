@@ -648,7 +648,7 @@ TV_PKG = re.compile(r"(?:^|[._])(?:tv|androidtv|atv|leanback)(?:$|[._])")
 TV_NAME = re.compile(r"(?:TV|\bTv)\b|Android ?TV|\bLeanback\b")
 
 
-WEAR_FILE = re.compile(r"(?:^|[-_.])(?:wear|watch|wearos)(?:[-_.]|$)", re.I)
+WEAR_FILE = re.compile(r"(?:^|[-_.])(?:wear|watch|wearos|automotive|car)(?:[-_.]|$)", re.I)
 TV_FILE = re.compile(r"(?:^|[-_.])(?:tv|androidtv|leanback)(?:[-_.]|$)", re.I)
 
 
