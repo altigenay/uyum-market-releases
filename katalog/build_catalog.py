@@ -580,7 +580,7 @@ def collect():
     for pname, e in pkgs.items():
         groups = []
         for g in e["groups"].values():
-            g["variants"] = list(g["variants"].values())
+            g["variants"] = split_tv(list(g["variants"].values()))
             if g["variants"]:
                 g["top"] = max(x["v"] for x in g["variants"])
                 groups.append(g)
@@ -648,13 +648,33 @@ TV_PKG = re.compile(r"(?:^|[._])(?:tv|androidtv|atv|leanback)(?:$|[._])")
 TV_NAME = re.compile(r"(?:TV|\bTv)\b|Android ?TV|\bLeanback\b")
 
 
+WEAR_FILE = re.compile(r"(?:^|[-_.])(?:wear|watch|wearos)(?:[-_.]|$)", re.I)
+TV_FILE = re.compile(r"(?:^|[-_.])(?:tv|androidtv|leanback)(?:[-_.]|$)", re.I)
+
+
+def _file(v):
+    return v["u"].rsplit("/", 1)[-1]
+
+
+def tv_variant(v):
+    return bool(v.get("tv") or (v.get("lb") and TV_FILE.search(_file(v))))
+
+
+def split_tv(variants):
+    """Aynı paketle telefon + TV + saat APK'sı yayınlayan projeler (ör. Pocket Casts): saat APK'ları atılır,
+    telefon APK'sı varken TV APK'sı da atılır (yoksa telefona TV/saat sürümü seçilebilirdi)."""
+    vs = [v for v in variants if not WEAR_FILE.search(_file(v))]
+    phone = [v for v in vs if not tv_variant(v)]
+    return phone if phone else vs
+
+
 def tv_app(it, variants):
     """Android TV için yapılmış uygulama mı. Zorunlu leanback ya da yalnız TV başlatıcısı kesin işarettir;
     TV başlatıcısı da olan (VLC gibi ikisinde de çalışan) uygulamalar ancak adı/paketi TV diyorsa TV sayılır."""
-    if any(v.get("tv") for v in variants):
+    if variants and all(tv_variant(v) for v in variants):
         return True
     named = bool(TV_PKG.search(it["p"].lower()) or TV_NAME.search(it["n"] or ""))
-    return named and any(v.get("lb") for v in variants)
+    return bool(variants) and named and all(v.get("lb") for v in variants)
 
 
 def main():
