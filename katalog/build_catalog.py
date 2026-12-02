@@ -544,6 +544,8 @@ def collect():
                     "ts": _int(sdk.get("targetSdkVersion")) or _int(sdk.get("minSdkVersion"), 1),
                     "sz": _int((v.get("file") or {}).get("size")),
                     "ab": [a for a in (man.get("nativecode") or []) if isinstance(a, str)],
+                    "tv": 1 if any((f or {}).get("name") == "android.software.leanback"
+                                   for f in (man.get("features") or [])) else 0,
                 })
             if tag not in SUPPLEMENT and meta:
                 entry["metas"].append((tier, tag, base, meta))
@@ -642,6 +644,19 @@ def vjson(vs):
     return out
 
 
+TV_PKG = re.compile(r"(?:^|[._])(?:tv|androidtv|atv|leanback)(?:$|[._])")
+TV_NAME = re.compile(r"(?:TV|\bTv)\b|Android ?TV|\bLeanback\b")
+
+
+def tv_app(it, variants):
+    """Android TV için yapılmış uygulama mı. Zorunlu leanback ya da yalnız TV başlatıcısı kesin işarettir;
+    TV başlatıcısı da olan (VLC gibi ikisinde de çalışan) uygulamalar ancak adı/paketi TV diyorsa TV sayılır."""
+    if any(v.get("tv") for v in variants):
+        return True
+    named = bool(TV_PKG.search(it["p"].lower()) or TV_NAME.search(it["n"] or ""))
+    return named and any(v.get("lb") for v in variants)
+
+
 def main():
     data = collect()
     names = {r[0]: r[1] for r in REPOS}
@@ -697,6 +712,8 @@ def main():
                 "sc": it["sc"], "fg": it["fg"],
                 "t": 1 if (it["s_tr"] or it["d_tr"]) else 0, "vs": vjson(vs0), "sg": list(g0["key"]),
             }
+            if tv_app(it, vs0):
+                o["tv"] = 1                         # yalnızca TV'de anlamlı: telefon/tablette listelenmez
             alts = [{"r": vs[0]["r"], "rn": rname(vs[0]["r"], it["p"]), "sg": list(g["key"]), "vs": vjson(vs)}
                     for g, vs in gs[1:] if g["key"]]
             if alts:

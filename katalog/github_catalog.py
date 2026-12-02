@@ -252,7 +252,8 @@ def collect():
             continue
         for a in apk_assets(v):
             jobs.append((name, a))
-    todo = [(n, a) for n, a in jobs if "p" not in cache.get(a["downloadUrl"], {})]   # hatalılar yeniden denenir
+    todo = [(n, a) for n, a in jobs if "p" not in cache.get(a["downloadUrl"], {})
+            or "lb" not in cache[a["downloadUrl"]]]   # hatalılar ve TV bilgisi olmayan eski kayıtlar yeniden okunur
     print(f"[github] {len(repos)} proje, {len(jobs)} APK; okunacak yeni: {len(todo)}", flush=True)
     lock = threading.Lock()
     done = [0]
@@ -301,7 +302,8 @@ def collect():
         e["variants"].append({"u": a["downloadUrl"], "r": "gh", "v": m["v"], "vn": m.get("vn") or "",
                               "m": m.get("m") or 1, "x": m.get("x") or 0, "ts": m.get("ts") or m.get("m") or 1,
                               "sz": m.get("sz") or a.get("size") or 0, "ab": m.get("ab") or [],
-                              "sg": [m["sg"]] if m.get("sg") else []})
+                              "sg": [m["sg"]] if m.get("sg") else [],
+                              "tv": m.get("tv") or 0, "lb": m.get("lb") or 0})
     print(f"[github] {len(out)} uygulama (paket)", flush=True)
     return out
 

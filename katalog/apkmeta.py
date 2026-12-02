@@ -136,6 +136,20 @@ def parse_manifest(buf):
             tag = strings[name_i] if name_i < len(strings) else ""
             a_start, a_size, a_count = struct.unpack("<HHH", buf[p + 24:p + 30])
             q = p + 16 + a_start
+            if tag in ("uses-feature", "category"):    # TV'ye özgü mü: leanback zorunlu ya da yalnız TV başlatıcısı
+                attrs = {}
+                for _ in range(a_count):
+                    _, aname, raw, _, _, dtype, data = struct.unpack("<IIIHBBI", buf[q:q + 20])
+                    rid = resmap[aname] if aname < len(resmap) else 0
+                    if rid == 0x01010003 and dtype == 0x03 and data < len(strings):
+                        attrs["name"] = strings[data]
+                    elif rid == 0x0101028E and dtype == 0x12:
+                        attrs["required"] = data != 0
+                    q += a_size
+                if tag == "uses-feature" and attrs.get("name"):
+                    out.setdefault("_features", {})[attrs["name"]] = attrs.get("required", True)
+                elif tag == "category" and attrs.get("name"):
+                    out.setdefault("_categories", set()).add(attrs["name"])
             if tag in ("manifest", "uses-sdk"):
                 for _ in range(a_count):
                     _, aname, raw, _, _, dtype, data = struct.unpack("<IIIHBBI", buf[q:q + 20])
@@ -154,8 +168,6 @@ def parse_manifest(buf):
                         if val is not None and key not in out:
                             out[key] = val
                     q += a_size
-            if tag == "application":
-                break
         p += csize
     return out
 
@@ -213,7 +225,18 @@ def inspect(url, size=0):
         "ab": abis,
         "sg": _signer(f, cd_off),
         "sz": f.size,
+        "tv": 1 if tv_only(m) else 0,
+        "lb": 1 if "android.intent.category.LEANBACK_LAUNCHER" in (m.get("_categories") or set()) else 0,
     }
+
+
+def tv_only(m):
+    """Yalnızca Android TV'de çalışan uygulama: leanback özelliği zorunlu, ya da TV başlatıcısı var ama
+    telefon/tablet başlatıcısı (LAUNCHER) yok."""
+    if (m.get("_features") or {}).get("android.software.leanback"):
+        return True
+    cats = m.get("_categories") or set()
+    return "android.intent.category.LEANBACK_LAUNCHER" in cats and "android.intent.category.LAUNCHER" not in cats
 
 
 if __name__ == "__main__":
